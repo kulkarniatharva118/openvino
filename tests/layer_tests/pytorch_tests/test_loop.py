@@ -69,6 +69,42 @@ class TestWhileLoopFX(PytorchLayerTest):
 
         return WhileLoopScalar(), "while_loop"
 
+    def create_model_captured_input_body(self):
+        """While loop where body captures an external tensor (issue #40456)."""
+        class WhileLoopCapturedBody(torch.nn.Module):
+            def forward(self, x):
+                def cond(step, output):
+                    return step < output.shape[0]
+
+                def body(step, output):
+                    index = step.reshape(1)
+                    update = 2 * x.index_select(0, index)
+                    return step + 1, output.index_copy(0, index, update)
+
+                start = torch.zeros((), dtype=torch.int64)
+                _, output = torch.while_loop(cond, body, (start, torch.zeros_like(x)))
+                return output
+
+        return WhileLoopCapturedBody(), "while_loop"
+
+    def create_model_captured_input_cond_and_body(self):
+        """While loop where both cond and body capture external tensors."""
+        class WhileLoopCapturedCondAndBody(torch.nn.Module):
+            def forward(self, x):
+                limit = (x.sum() * 0 + 3).to(torch.int64)
+
+                def cond(step, acc):
+                    return step < limit
+
+                def body(step, acc):
+                    return step + 1, acc + x
+
+                start = torch.zeros((), dtype=torch.int64)
+                _, acc = torch.while_loop(cond, body, (start, torch.zeros_like(x)))
+                return acc
+
+        return WhileLoopCapturedCondAndBody(), "while_loop"
+
     @pytest.mark.parametrize("num_iterations", [1, 3, 5, 10])
     @pytest.mark.nightly
     @pytest.mark.precommit_torch_export
@@ -89,6 +125,20 @@ class TestWhileLoopFX(PytorchLayerTest):
     def test_while_loop_scalar_only(self, ie_device, precision, ir_version):
         self.input_shape = (2, 3)
         self._test(*self.create_model_scalar_only(), ie_device, precision,
+                   ir_version, trace_model=False, use_torch_export=True, fx_kind="while_loop")
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit_torch_export
+    def test_while_loop_captured_input_body(self, ie_device, precision, ir_version):
+        self.input_shape = (4, 3)
+        self._test(*self.create_model_captured_input_body(), ie_device, precision,
+                   ir_version, trace_model=False, use_torch_export=True, fx_kind="while_loop")
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit_torch_export
+    def test_while_loop_captured_input_cond_and_body(self, ie_device, precision, ir_version):
+        self.input_shape = (4, 3)
+        self._test(*self.create_model_captured_input_cond_and_body(), ie_device, precision,
                    ir_version, trace_model=False, use_torch_export=True, fx_kind="while_loop")
 
 

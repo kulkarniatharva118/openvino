@@ -82,9 +82,11 @@ OutputVector translate_loop(const NodeContext& context) {
 OutputVector translate_while_loop_fx(const NodeContext& context) {
     // FX while_loop has structure:
     // - 2 subgraphs: cond_fn (index 0) and body_fn (index 1)
-    // - inputs = carried_inputs (values that are updated each iteration)
-    // - cond_fn takes carried_inputs, returns boolean scalar
-    // - body_fn takes carried_inputs, returns new carried_inputs
+    // - inputs = [carried_inputs..., additional_inputs...]
+    //   - carried_inputs: values updated each iteration and returned by body_fn
+    //   - additional_inputs: captured tensors that remain invariant across iterations
+    // - cond_fn takes (carried_inputs, additional_inputs), returns boolean scalar
+    // - body_fn takes (carried_inputs, additional_inputs), returns new carried_inputs
     //
     // OpenVINO Loop requires:
     // - trip_count (max iterations)
@@ -92,7 +94,8 @@ OutputVector translate_while_loop_fx(const NodeContext& context) {
     // - body model with Parameters and Results where:
     //   - Parameter[0] is iteration counter
     //   - Result[0] is next condition
-    //   - Other parameters/results are carried values
+    //   - Parameter[1..num_carried] / Result[1..num_carried] are carried values
+    //   - Parameter[num_carried+1..num_inputs] are invariant (captured) values
 
     auto decoder = context.get_decoder();
     PYTORCH_OP_CONVERSION_CHECK(
@@ -100,8 +103,8 @@ OutputVector translate_while_loop_fx(const NodeContext& context) {
         "while_loop must have 2 subgraphs (cond and body), got " + std::to_string(decoder->get_subgraph_size()));
 
     const auto& inputs = context.inputs();
-    const size_t num_carried = inputs.size();
-    PYTORCH_OP_CONVERSION_CHECK(num_carried > 0, "while_loop must have at least one carried input.");
+    const size_t num_inputs = inputs.size();
+    PYTORCH_OP_CONVERSION_CHECK(num_inputs > 0, "while_loop must have at least one input.");
 
     // Convert cond and body subgraphs
     auto cond_model = context.convert_subgraph(0);
@@ -112,19 +115,28 @@ OutputVector translate_while_loop_fx(const NodeContext& context) {
     auto body_params = body_model->get_parameters();
     auto body_results = body_model->get_results();
 
+    const size_t num_carried = body_results.size();
+    PYTORCH_OP_CONVERSION_CHECK(num_carried > 0, "while_loop must have at least one carried input.");
+    PYTORCH_OP_CONVERSION_CHECK(num_carried <= num_inputs,
+                                "body_fn cannot return more outputs than total inputs. Got " +
+                                    std::to_string(num_carried) + " outputs for " + std::to_string(num_inputs) +
+                                    " inputs.");
+    PYTORCH_OP_CONVERSION_CHECK(body_params.size() == num_inputs,
+                                "body_fn must take same number of inputs as while_loop inputs. Expected " +
+                                    std::to_string(num_inputs) + ", got " + std::to_string(body_params.size()));
+    PYTORCH_OP_CONVERSION_CHECK(cond_params.size() == num_inputs,
+                                "cond_fn must take same number of inputs as while_loop inputs. Expected " +
+                                    std::to_string(num_inputs) + ", got " + std::to_string(cond_params.size()));
     PYTORCH_OP_CONVERSION_CHECK(cond_results.size() == 1, "cond_fn must have exactly one output (boolean condition).");
-    PYTORCH_OP_CONVERSION_CHECK(body_results.size() == num_carried,
-                                "body_fn must return same number of outputs as carried inputs. Expected " +
-                                    std::to_string(num_carried) + ", got " + std::to_string(body_results.size()));
 
     // Build combined body model for OpenVINO Loop:
-    // Parameters: [counter, ...carried_inputs]
+    // Parameters: [counter, ...carried_inputs, ...additional_inputs]
     // Results: [condition, ...new_carried_values]
     //
     // Implementation approach:
-    // 1. Create parameters for [counter, carried_inputs]
+    // 1. Create parameters for [counter, carried_inputs, additional_inputs]
     // 2. Clone body operations connected to new parameters
-    // 3. Clone cond operations connected to body outputs
+    // 3. Clone cond operations connected to body outputs (carried) and invariant parameters (additional)
     // 4. Return [cond_output, body_outputs]
 
     // Create trip_count (large number for while loop)
@@ -135,7 +147,7 @@ OutputVector translate_while_loop_fx(const NodeContext& context) {
     auto init_cond = ov::opset10::Constant::create(ov::element::boolean, ov::Shape{}, {true});
 
     // For FX while_loop, we need to construct a proper body
-    // The body should be: [counter, x0, x1, ...] -> [cond(body(x0,x1,...)), body(x0,x1,...)]
+    // The body should be: [counter, x0, x1, ..., cap0, ...] -> [cond(body(x...), cap...), body(x..., cap...)]
 
     // Create new parameters for the loop body
     ov::ParameterVector loop_body_params;
@@ -144,17 +156,21 @@ OutputVector translate_while_loop_fx(const NodeContext& context) {
     loop_counter->set_friendly_name("loop_iteration");
     loop_body_params.push_back(std::move(loop_counter));
 
-    // carried inputs
-    for (size_t i = 0; i < num_carried; i++) {
+    // carried inputs and additional (captured/invariant) inputs
+    for (size_t i = 0; i < num_inputs; i++) {
         auto param =
             std::make_shared<ov::opset10::Parameter>(inputs[i].get_element_type(), inputs[i].get_partial_shape());
-        param->set_friendly_name("loop_carried_" + std::to_string(i));
+        if (i < num_carried) {
+            param->set_friendly_name("loop_carried_" + std::to_string(i));
+        } else {
+            param->set_friendly_name("loop_additional_" + std::to_string(i - num_carried));
+        }
         loop_body_params.push_back(std::move(param));
     }
 
     // Map body model parameters to loop body parameters
     std::map<std::shared_ptr<ov::Node>, std::shared_ptr<ov::Node>> body_param_map;
-    for (size_t i = 0; i < body_params.size() && i < num_carried; i++) {
+    for (size_t i = 0; i < num_inputs; i++) {
         body_param_map[body_params[i]] = loop_body_params[i + 1];
     }
 
@@ -200,8 +216,7 @@ OutputVector translate_while_loop_fx(const NodeContext& context) {
         }
     }
 
-    // Now clone cond model and connect to cloned body outputs
-    // Create separate maps for cond params -> body outputs and cloned operations
+    // Now clone cond model and connect to cloned body outputs (carried) and invariant params (additional)
     std::map<ov::Node*, size_t> cond_param_to_idx;  // Maps cond param to index
     for (size_t i = 0; i < cond_params.size(); i++) {
         cond_param_to_idx[cond_params[i].get()] = i;
@@ -218,9 +233,14 @@ OutputVector translate_while_loop_fx(const NodeContext& context) {
             auto source = input.get_source_output();
             auto source_node = source.get_node();
             if (cond_param_to_idx.count(source_node)) {
-                // This input is from a cond parameter - connect to corresponding body output
+                // Carried inputs connect to updated body outputs;
+                // additional (captured) inputs connect to invariant loop body parameters.
                 size_t param_idx = cond_param_to_idx.at(source_node);
-                new_inputs.push_back(cloned_body_outputs[param_idx]);
+                if (param_idx < num_carried) {
+                    new_inputs.push_back(cloned_body_outputs[param_idx]);
+                } else {
+                    new_inputs.push_back(loop_body_params[param_idx + 1]->output(0));
+                }
             } else if (cond_cloned_map.count(source_node)) {
                 // This input is from a previously cloned cond operation
                 new_inputs.push_back(cond_cloned_map[source_node]->output(source.get_index()));
@@ -242,8 +262,16 @@ OutputVector translate_while_loop_fx(const NodeContext& context) {
     ov::Output<ov::Node> cond_output;
     for (const auto& result : cond_results) {
         auto source = result->input(0).get_source_output();
-        if (cond_cloned_map.count(source.get_node())) {
-            cond_output = cond_cloned_map[source.get_node()]->output(source.get_index());
+        auto source_node = source.get_node();
+        if (cond_cloned_map.count(source_node)) {
+            cond_output = cond_cloned_map[source_node]->output(source.get_index());
+        } else if (cond_param_to_idx.count(source_node)) {
+            size_t param_idx = cond_param_to_idx.at(source_node);
+            if (param_idx < num_carried) {
+                cond_output = cloned_body_outputs[param_idx];
+            } else {
+                cond_output = loop_body_params[param_idx + 1]->output(0);
+            }
         } else {
             cond_output = source;
         }
@@ -275,6 +303,11 @@ OutputVector translate_while_loop_fx(const NodeContext& context) {
     // Set merged inputs (carried values)
     for (size_t i = 0; i < num_carried; i++) {
         loop->set_merged_input(loop_body_params[i + 1], inputs[i], loop_body_results[i + 1]);
+    }
+
+    // Set invariant inputs (captured/additional values)
+    for (size_t i = num_carried; i < num_inputs; i++) {
+        loop->set_invariant_input(loop_body_params[i + 1], inputs[i]);
     }
 
     // Validate and get outputs
